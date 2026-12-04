@@ -1,0 +1,176 @@
+# Builds OneOS for the Galaxy Tab S7 (One UI 9 port) whenever upstream OneOS publishes a release.
+# The tablet's OneOS updates itself from this repository's releases (its in-app updater reads update.json here).
+name: Tab S7 build
+
+on:
+  schedule:
+    - cron: "17 */3 * * *" # every 3 hours
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Rebuild even if this version was already built"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: tab-s7-build
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: fahadalijaved/OneOS
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Check for a new OneOS release
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=$(gh release view --repo "$UPSTREAM" --json tagName --jq .tagName)
+          echo "Latest OneOS release: $tag"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 && [ "${{ inputs.force }}" != "true" ]; then
+            echo "Already built $tag."
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Get this repository (the Tab S7 changes)
+        if: steps.check.outputs.build == 'true'
+        uses: actions/checkout@v4
+        with:
+          path: tab-s7
+
+      - name: Get OneOS ${{ steps.check.outputs.tag }}
+        if: steps.check.outputs.build == 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.UPSTREAM }}
+          ref: ${{ steps.check.outputs.tag }}
+          path: oneos
+
+      - name: Apply the Tab S7 changes
+        if: steps.check.outputs.build == 'true'
+        run: python3 tab-s7/tools/apply_tab_s7.py oneos "$GITHUB_REPOSITORY"
+
+      - uses: actions/setup-java@v4
+        if: steps.check.outputs.build == 'true'
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Android SDK licences and the Android 17 platform
+        if: steps.check.outputs.build == 'true'
+        run: |
+          SDKM=$(ls "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager | tail -n 1)
+          yes | "$SDKM" --licenses >/dev/null 2>&1 || true
+          p=$("$SDKM" --list 2>/dev/null | grep -oE 'platforms;android-37[^ |]*' | sort -u | head -n 1 || true)
+          if [ -n "$p" ]; then "$SDKM" "$p" >/dev/null || true; fi
+          echo "sdk.dir=$ANDROID_HOME" > oneos/app-android/local.properties
+
+      - name: Signing key
+        if: steps.check.outputs.build == 'true'
+        env:
+          KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+        run: |
+          [ -n "$KEYSTORE_B64" ] || { echo "::error::The KEYSTORE_B64 secret is missing (run the setup script again)"; exit 1; }
+          mkdir -p ~/.oneos-release
+          echo "$KEYSTORE_B64" | base64 -d > ~/.oneos-release/release.jks
+          {
+            echo "storeFile=$HOME/.oneos-release/release.jks"
+            echo "storePassword=$KEYSTORE_PASSWORD"
+            echo "keyAlias=oneos"
+            echo "keyPassword=$KEYSTORE_PASSWORD"
+          } > ~/.oneos-release/keystore.properties
+
+      - name: Refresh the generated device docs
+        if: steps.check.outputs.build == 'true'
+        working-directory: oneos/app-android
+        env:
+          GH_PACKAGES_USER: ${{ secrets.GH_PACKAGES_USER }}
+          GH_PACKAGES_TOKEN: ${{ secrets.GH_PACKAGES_TOKEN }}
+        run: |
+          ./gradlew --no-daemon :core:model:test --tests '*DeviceListTest' --tests '*ImageGuideTest' || true
+          [ -f core/model/build/devices.json ] && cp core/model/build/devices.json ../docs/devices.json
+          [ -f core/model/build/download-images.md ] && cp core/model/build/download-images.md ../docs/download-images.md
+          true
+
+      - name: Build the companion app
+        if: steps.check.outputs.build == 'true'
+        working-directory: oneos
+        env:
+          GH_PACKAGES_USER: ${{ secrets.GH_PACKAGES_USER }}
+          GH_PACKAGES_TOKEN: ${{ secrets.GH_PACKAGES_TOKEN }}
+        run: sh scripts/build-guest-manager.sh release
+
+      - name: Test and build OneOS
+        if: steps.check.outputs.build == 'true'
+        working-directory: oneos/app-android
+        env:
+          GH_PACKAGES_USER: ${{ secrets.GH_PACKAGES_USER }}
+          GH_PACKAGES_TOKEN: ${{ secrets.GH_PACKAGES_TOKEN }}
+        run: ./gradlew --no-daemon :core:model:test :app:testFullReleaseUnitTest :app:assembleFullRelease
+
+      - name: Publish the release
+        if: steps.check.outputs.build == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.check.outputs.tag }}
+        run: |
+          gradle=oneos/app-android/app/build.gradle.kts
+          code=$(grep -oE '^[[:space:]]*versionCode = [0-9]+' "$gradle" | head -n 1 | grep -oE '[0-9]+')
+          name=$(grep -oE '^[[:space:]]*versionName = "[0-9.]+"' "$gradle" | head -n 1 | grep -oE '[0-9.]+')
+          [ -n "$code" ] && [ -n "$name" ] || { echo "::error::Couldn't read the version from build.gradle.kts"; exit 1; }
+          mkdir -p out
+          cp oneos/app-android/app/build/outputs/apk/full/release/app-full-release.apk "out/OneOS-$name.apk"
+          gh release download "$TAG" --repo "$UPSTREAM" --pattern update.json --output upstream-update.json || echo '{}' > upstream-update.json
+          python3 - "$code" "$name" "$GITHUB_REPOSITORY" "$TAG" <<'EOF'
+          import hashlib, json, os, sys
+          code, name, repo, tag = sys.argv[1:]
+          apk = f"out/OneOS-{name}.apk"
+          try:
+              up = json.load(open("upstream-update.json"))
+          except Exception:
+              up = {}
+          u = {k: v for k, v in up.items() if k in ("notes", "systems")}
+          u.update({
+              "versionCode": int(code),
+              "versionName": name,
+              "bytes": os.path.getsize(apk),
+              "sha256": hashlib.sha256(open(apk, "rb").read()).hexdigest(),
+              "apk": f"https://github.com/{repo}/releases/download/v{name}/OneOS-{name}.apk",
+          })
+          if isinstance(u.get("systems"), list):
+              u["systems"] = ",".join(u["systems"])
+          if "notes" in u:
+              u["notes"] = str(u["notes"]).replace('"', "'").replace("\\", "/")
+          open("out/update.json", "w").write(json.dumps(u, ensure_ascii=False))
+          print(json.dumps(u, indent=1))
+          EOF
+          gh release delete "v$name" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag 2>/dev/null || true
+          gh release create "v$name" --repo "$GITHUB_REPOSITORY" --latest \
+            --title "OneOS $name for the Galaxy Tab S7" \
+            --notes "OneOS $TAG (https://github.com/$UPSTREAM/releases/tag/$TAG) with the Galaxy Tab S7 (One UI 9 port) added. Install OneOS-$name.apk; after that the app updates itself from here." \
+            "out/OneOS-$name.apk" out/update.json
+
+  # GitHub pauses scheduled workflows in a repository with no commits for 60 days: an empty commit every ~45 days.
+  keepalive:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          last=$(git log -1 --format=%ct)
+          if [ $(( $(date +%s) - last )) -gt $(( 45 * 86400 )) ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git commit --allow-empty -m "Keep the scheduled Tab S7 build running"
+            git push
+          fi
