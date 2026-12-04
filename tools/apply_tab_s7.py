@@ -189,6 +189,18 @@ edit(ROOT / "switcher/assets/guest_prepare.sh", lambda t: after_block(
 edit(ROOT / "switcher/assets/return_to_oneui.sh", lambda t: after_block(
     t, r'^if \[ -f "\$S/bpf_l4s\.created" \]; then\n', "return_to_oneui.sh L4S block", (SNIP / "return_to_oneui.sh").read_text()))
 
+# 5d. Smoother ColorOS and a working brightness slider on the Tab S7 (session a392d42d)
+def guest_props(t):
+    m = one(r'^    if \[ "\$\{ONEOS_GUEST_BLUR:-1\}" = 1 \]; then\n', t, "guest_props.sh blur override")
+    return insert_before(t, m, (SNIP / "guest_props_tab_s7.sh").read_text())
+edit(ROOT / "switcher/assets/guest_props.sh", guest_props)
+
+def guest_start(t):
+    m = one(r"^# The Galaxy Tab S9 FE only \(pull request #371, its Himax TDDI panel\)", t, "guest_start.sh brightness bridge")
+    one(r'^if \[ \$BRIDGE = 1 \]; then\n', t, "guest_start.sh bridge start")
+    return insert_before(t, m, (SNIP / "guest_start_tab_s7.sh").read_text())
+edit(ROOT / "switcher/assets/guest_start.sh", guest_start)
+
 # 5c. This build's own version: upstream x 10 + revision, name + ".<revision>"
 if REV:
     def version(t):
