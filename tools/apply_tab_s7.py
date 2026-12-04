@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
 """Adds the Galaxy Tab S7 (One UI 9 port) to a fresh OneOS checkout.
 
-Usage: apply_tab_s7.py <OneOS checkout> <owner/repo for app updates>
+Usage: apply_tab_s7.py <OneOS checkout> <owner/repo for app updates> [revision]
+
+revision (REVISION in this repository): this build's own fixes on top of an upstream release. The app's
+versionCode becomes upstream x 10 + revision and its versionName gets ".<revision>", so a fix reaches the
+tablet as an update between OneOS releases and the next OneOS release is still newer.
 
 Each edit finds its place by structure, not line numbers, so it keeps working as upstream adds
 devices. If upstream changes something this relies on, it stops with a clear message instead of
@@ -13,6 +17,9 @@ from pathlib import Path
 
 ROOT = Path(sys.argv[1]).resolve()
 REPO = sys.argv[2] if len(sys.argv) > 2 else ""
+REV = int(sys.argv[3]) if len(sys.argv) > 3 else 0
+if not 0 <= REV <= 9:
+    sys.exit("apply_tab_s7: revision must be 0-9")
 M = ROOT / "app-android/core/model/src/main/kotlin/com/fahadali/oneos/core/model"
 T = ROOT / "app-android/core/model/src/test/kotlin/com/fahadali/oneos/core/model"
 ROOTSH = ROOT / "app-android/app/src/full/assets/root/oneos_root.sh"
@@ -155,6 +162,41 @@ def root_sh(t):
         t = t[: m.end(1)] + f" {PID}" + t[m.end(1):]
     return t
 edit(ROOTSH, root_sh)
+
+# 5b. The GPU memory map Android 17's system_server needs (it aborted 31 s into ColorOS on the Tab S7, kernel 4.19)
+SNIP = Path(__file__).resolve().parent / "snippets"
+
+def bpf_helper(t):
+    m = one(r"^int main\(int argc, char \*\*argv\) \{\n", t, "oneos_bpf_ringbuf.c main()")
+    t = insert_before(t, m, (SNIP / "bpf_helper.c").read_text())
+    m = one(r'^([ \t]*)if \(argc >= 4 && strcmp\(argv\[1\], "alias"\) == 0\)', t, "oneos_bpf_ringbuf.c dispatch")
+    ind = m.group(1)
+    return insert_before(t, m, f'{ind}if (argc >= 3 && strcmp(argv[1], "map-info") == 0) return map_info(argv[2]);\n'
+                         f'{ind}if (argc >= 6 && strcmp(argv[1], "hash-create") == 0)\n'
+                         f'{ind}    return hash_create(argv[2], strtoul(argv[3], NULL, 0), strtoul(argv[4], NULL, 0), strtoul(argv[5], NULL, 0));\n')
+edit(ROOT / "switcher/native/oneos_bpf_ringbuf.c", bpf_helper)
+
+def after_block(t, start_pattern, where, snippet):
+    m = one(start_pattern, t, where)
+    end = t.find("\nfi\n", m.end())
+    if end < 0:
+        fail(f"{where}: end of block not found")
+    end += len("\nfi\n")
+    return t[:end] + snippet + t[end:]
+
+edit(ROOT / "switcher/assets/guest_prepare.sh", lambda t: after_block(
+    t, r'^rm -f "\$STAGE/bpf_l4s\.created"\n', "guest_prepare.sh L4S block", (SNIP / "guest_prepare.sh").read_text()))
+edit(ROOT / "switcher/assets/return_to_oneui.sh", lambda t: after_block(
+    t, r'^if \[ -f "\$S/bpf_l4s\.created" \]; then\n', "return_to_oneui.sh L4S block", (SNIP / "return_to_oneui.sh").read_text()))
+
+# 5c. This build's own version: upstream x 10 + revision, name + ".<revision>"
+if REV:
+    def version(t):
+        m = one(r"^([ \t]*versionCode = )(\d+)$", t, "build.gradle.kts versionCode")
+        t = t[: m.start(2)] + str(int(m.group(2)) * 10 + REV) + t[m.end(2):]
+        m = one(r'^([ \t]*versionName = ")([0-9.]+)"$', t, "build.gradle.kts versionName")
+        return t[: m.end(2)] + f".{REV}" + t[m.end(2):]
+    edit(ROOT / "app-android/app/build.gradle.kts", version)
 
 # 6. Tests: counts that include every device, the full profile list, and the port rule
 def profiles_test(t):

@@ -27,26 +27,28 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
-      - name: Check for a new OneOS release
+      - name: Get this repository (the Tab S7 changes)
+        uses: actions/checkout@v4
+        with:
+          path: tab-s7
+
+      - name: Check for a new OneOS release or a new revision here
         id: check
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           tag=$(gh release view --repo "$UPSTREAM" --json tagName --jq .tagName)
-          echo "Latest OneOS release: $tag"
+          rev=$(tr -dc 0-9 < tab-s7/REVISION)
+          ours="$tag.${rev:-0}"
+          echo "Latest OneOS release: $tag; this build: $ours"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 && [ "${{ inputs.force }}" != "true" ]; then
-            echo "Already built $tag."
+          echo "rev=${rev:-0}" >> "$GITHUB_OUTPUT"
+          if gh release view "$ours" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 && [ "${{ inputs.force }}" != "true" ]; then
+            echo "Already built $ours."
             echo "build=false" >> "$GITHUB_OUTPUT"
           else
             echo "build=true" >> "$GITHUB_OUTPUT"
           fi
-
-      - name: Get this repository (the Tab S7 changes)
-        if: steps.check.outputs.build == 'true'
-        uses: actions/checkout@v4
-        with:
-          path: tab-s7
 
       - name: Get OneOS ${{ steps.check.outputs.tag }}
         if: steps.check.outputs.build == 'true'
@@ -58,7 +60,7 @@ jobs:
 
       - name: Apply the Tab S7 changes
         if: steps.check.outputs.build == 'true'
-        run: python3 tab-s7/tools/apply_tab_s7.py oneos "$GITHUB_REPOSITORY"
+        run: python3 tab-s7/tools/apply_tab_s7.py oneos "$GITHUB_REPOSITORY" "${{ steps.check.outputs.rev }}"
 
       - uses: actions/setup-java@v4
         if: steps.check.outputs.build == 'true'
@@ -90,6 +92,17 @@ jobs:
             echo "keyAlias=oneos"
             echo "keyPassword=$KEYSTORE_PASSWORD"
           } > ~/.oneos-release/keystore.properties
+
+      - name: Build the BPF helper (the GPU memory map fix)
+        if: steps.check.outputs.build == 'true'
+        working-directory: oneos
+        run: |
+          NDK="${ANDROID_NDK_LATEST_HOME:-$(ls -d "$ANDROID_HOME"/ndk/* | sort -V | tail -n 1)}"
+          BIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          "$BIN/clang" --target=aarch64-linux-android29 -static -O2 -Wall -Wextra -Werror \
+            -o switcher/assets/oneos_bpf_ringbuf switcher/native/oneos_bpf_ringbuf.c
+          "$BIN/llvm-strip" switcher/assets/oneos_bpf_ringbuf
+          ls -l switcher/assets/oneos_bpf_ringbuf
 
       - name: Refresh the generated device docs
         if: steps.check.outputs.build == 'true'
