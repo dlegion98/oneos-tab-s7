@@ -138,6 +138,8 @@ if REPO:
             t = t[: m.start()] + f'const val {const} = "https://github.com/{REPO}/releases/' + t[m.end():]
         return t
     edit(M / "AppUpdate.kt", updates)
+    # Its tests expect release links on the updates repository too.
+    edit(T / "AppUpdateTest.kt", lambda t: t.replace("https://github.com/fahadalijaved/OneOS/releases/", f"https://github.com/{REPO}/releases/"))
 
 # 5. The root script's own profile tables (copied from the Tab S9's, so new systems follow)
 def root_sh(t):
