@@ -117,7 +117,7 @@ jobs:
         env:
           GH_PACKAGES_USER: ${{ secrets.GH_PACKAGES_USER }}
           GH_PACKAGES_TOKEN: ${{ secrets.GH_PACKAGES_TOKEN }}
-        run: ./gradlew --no-daemon :core:model:test :app:testFullReleaseUnitTest :app:assembleFullRelease
+        run: ./gradlew --no-daemon :core:model:test :core:root:test :app:testFullDebugUnitTest :app:assembleFullRelease
 
       - name: Publish the release
         if: steps.check.outputs.build == 'true'
